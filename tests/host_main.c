@@ -8,6 +8,7 @@
 #include "../source/transport.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -30,6 +31,7 @@ int main(int argc, char **argv)
         .root_path = argv[1], .storage_desc = "SD Card", .manufacturer = "Nintendo",
         .model = "Switch 2", .friendly_name = "Nintendo Switch 2", .version = "test",
         .serial = "TEST0001", .stop = &stop,
+        .buf_size = getenv("MTP_BUF") ? (uint32_t)atoi(getenv("MTP_BUF")) : 0,
     };
     status_init();
     tp_init();

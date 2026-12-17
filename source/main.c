@@ -16,7 +16,7 @@
 #include "status.h"
 #include "transport.h"
 
-#define APP_VERSION "1.0.0"
+#define APP_VERSION "1.1.0"
 #define W 78   /* usable console columns (80 minus margins) */
 #define ROWS 45   /* console rows (1-based; the last one must not end in \n) */
 #define CREDIT "made by @venustrikes"
@@ -72,6 +72,16 @@ static int wrap_at(const char *s, int cols)
     return cols;
 }
 
+/* Where to open the console on each OS. macOS has no built-in MTP: Finder
+ * never shows an MTP device, a client app is required. */
+#define MTP_APPS_HINT "Windows: This PC > Nintendo Switch 2. Mac: open the OpenMTP app (Finder can't show it). Linux: file manager."
+
+static const char *usb_state_name(uint8_t s)
+{
+    static const char *const k[] = { "detached", "attached", "powered", "reset", "address", "configured", "suspended" };
+    return s < sizeof(k) / sizeof(k[0]) ? k[s] : "?";
+}
+
 static void bar(double frac, int width, char *out)
 {
     int fill = (int)(frac * width + 0.5);
@@ -109,8 +119,20 @@ static void draw(const app_status_t *st)
     const char *dot, *label, *hint;
     switch (st->state) {
         case ST_STARTING:      dot = C_DIM;  label = "Starting...";            hint = ""; break;
-        case ST_WAITING_CABLE: dot = C_YEL;  label = "Waiting for a PC";       hint = "Connect a USB-C *data* cable from the console to your computer."; break;
-        case ST_CONNECTED:     dot = C_GRN;  label = "Connected";              hint = "Open \"Nintendo Switch 2\" in your file manager to browse the SD card."; break;
+        case ST_WAITING_CABLE:
+            dot = C_YEL;
+            if (st->usb_state == USBST_DETACHED) {
+                label = "Waiting for a PC";
+                hint = "Connect a USB-C data cable from the console to your computer.";
+            } else if (st->usb_state <= USBST_POWERED) {
+                label = "Cable in, PC not answering";
+                hint = "Some USB-C cables only charge: use a data cable, plugged into the computer itself (no hub or dock).";
+            } else {
+                label = "PC is setting up the console";
+                hint = "On a Mac, open OpenMTP. If this stays, try another cable or USB port.";
+            }
+            break;
+        case ST_CONNECTED:     dot = C_GRN;  label = "Connected";              hint = MTP_APPS_HINT; break;
         case ST_SESSION:       dot = C_GRN;  label = "Ready";                  hint = "Drag files in and out. Keep this app open while transferring."; break;
         case ST_TRANSFER:      dot = C_MAG;  label = "Transferring";           hint = "Keep this app open while transferring."; break;
         default:               dot = C_RED;  label = "Error";                  hint = st->error; break;
@@ -127,9 +149,16 @@ static void draw(const app_status_t *st)
     printf("            %s%.*s" C_RST EOL, hint_col, cols, rest);
 
     if (st->usb_speed_mps)
-        printf("  Link      %s" EOL, st->usb_speed_mps >= 1024 ? "USB 3 SuperSpeed" : st->usb_speed_mps >= 512 ? "USB 2 High-Speed" : "USB 1 Full-Speed (slow cable/port?)");
+        /* USB 2's ceiling is ~53 MB/s raw, 35-45 MB/s for real file copies:
+         * say so, since "why only 40 MB/s?" is the usual question. */
+        printf("  Link      %s%s" EOL, st->usb_speed_mps >= 1024 ? "USB 3 SuperSpeed"
+               : st->usb_speed_mps >= 512 ? "USB 2 High-Speed " C_DIM "(caps near 40 MB/s)" C_RST
+               : "USB 1 Full-Speed (slow cable/port?)",
+               st->usb_state == USBST_SUSPENDED ? C_DIM ", idle (PC paused the link)" C_RST : "");
     else
         printf("  Link      " C_DIM "-" C_RST EOL);
+    /* Raw USB state plus its history (one letter per change), for bug reports. */
+    printf("  USB       %s   " C_DIM "%.40s" C_RST EOL, usb_state_name(st->usb_state), st->usb_trail);
 
     human(g_sd_free, a, sizeof(a));
     human(g_sd_total, b, sizeof(b));
@@ -236,6 +265,7 @@ int main(int argc, char **argv)
         .version       = version,
         .serial        = serial,
         .stop          = &g_stop,
+        .buf_size      = 4u << 20,   /* 2 x 4 MiB; falls back to 2 x 1 MiB */
     };
 
     /* Every failure names its step and the Result (as the 2XXX-YYYY code the
@@ -243,7 +273,7 @@ int main(int argc, char **argv)
     bool worker_running = false;
     Result trc = 0;
     if (!mtp_init(&cfg)) {
-        status_set_error("Out of memory allocating the 2 MiB of transfer buffers.");
+        status_set_error("Out of memory allocating the transfer buffers (2 MiB minimum).");
     } else if (tp_init() != TP_OK) {
         u32 rc = tp_last_result();
         status_set_error("USB setup failed at \"%s\": error %04u-%04u (0x%X). Details under Recent activity.",
@@ -256,6 +286,7 @@ int main(int argc, char **argv)
         tp_exit();
     } else {
         worker_running = true;
+        status_log("Transfer buffers: 2 x %u MiB", (unsigned)(mtp_buf_size() >> 20));
     }
 
     printf("\x1b[2J");

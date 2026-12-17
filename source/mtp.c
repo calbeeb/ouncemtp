@@ -13,8 +13,11 @@
  *   dev  -> host  Response container  [len u32][type=3 u16][code u16][tid u32][params u32 x0..5]
  *
  * Throughput design:
- *   - Two 1 MiB page-aligned buffers are ping-ponged: while USB moves one,
- *     the SD card fills / drains the other (GetObject / SendObject).
+ *   - Two page-aligned buffers (4 MiB on the console, see mtp_init) are
+ *     ping-ponged: while USB moves one, the SD card fills / drains the other
+ *     (GetObject / SendObject). Big buffers mean fewer, larger SD reads and
+ *     writes, fewer USB round trips, and enough slack that an SD card's
+ *     occasional slow write doesn't leave the USB link idle.
  *   - File data is read()/written directly into the USB buffers: zero copy.
  *   - OUT reads are always posted in multiples of wMaxPacketSize, sized to
  *     exactly what the data phase still owes, so we never depend on the host
@@ -129,7 +132,7 @@ enum {
 #define STORAGE_ID      0x00010001u
 #define ALL_HANDLES     0xFFFFFFFFu
 #define LEN_UNKNOWN     UINT64_MAX
-#define BUF_SZ          (1u << 20)
+#define BUF_SZ          (1u << 20)   /* default and minimum buffer size */
 #define CMD_BUF_SZ      0x1000u
 #define XFER_TIMEOUT_MS 20000u
 #define DATASET_CAP     (16u << 20)
@@ -175,6 +178,7 @@ typedef struct {
 
 static mtp_config_t g_cfg;
 static uint8_t     *g_buf[2];
+static uint32_t     g_buf_sz = BUF_SZ;
 static uint8_t     *g_cmd;
 static uint8_t     *g_resp;
 static dbuf_t       g_db;
@@ -197,6 +201,18 @@ static void fmt_size(uint64_t n, char *out, size_t sz)
     else if (n >= (1ull << 20)) snprintf(out, sz, "%.1f MiB", (double)n / (1ull << 20));
     else if (n >= 1024)         snprintf(out, sz, "%.1f KiB", (double)n / 1024);
     else                        snprintf(out, sz, "%llu B", (unsigned long long)n);
+}
+
+/* Average speed of a finished transfer, in the UI's units (MiB/s, which is
+ * also what Windows' copy dialog calls "MB/s"). Empty below 1 MiB, where the
+ * per-file overhead says more than the link speed. */
+static void fmt_rate(uint64_t bytes, uint64_t start_ms, char *out, size_t sz)
+{
+    uint64_t ms = status_now_ms() - start_ms;
+    out[0] = 0;
+    if (bytes < (1u << 20)) return;
+    if (ms == 0) ms = 1;
+    snprintf(out, sz, ", %.1f MiB/s", (double)bytes * 1000.0 / (double)ms / (1u << 20));
 }
 
 static void fmt_date(time_t t, char *out, size_t sz)
@@ -269,7 +285,7 @@ static int copy_file(const char *src, const char *dst)
     if (out < 0) { close(in); return -1; }
     int rc = 0;
     for (;;) {
-        ssize_t n = read(in, g_buf[0], BUF_SZ);
+        ssize_t n = read(in, g_buf[0], g_buf_sz);
         if (n < 0) { rc = -1; break; }
         if (n == 0) break;
         if (write(out, g_buf[0], (size_t)n) != n) { rc = -1; break; }
@@ -314,7 +330,7 @@ typedef int (*src_fn)(void *ctx, uint8_t *dst, uint32_t want);
 /*
  * Streams a data container of `payload` bytes. The 12-byte header shares the
  * first buffer with the start of the payload, then every buffer except the
- * last is a full 1 MiB, i.e. a multiple of wMaxPacketSize, so the host sees
+ * last is full (whole MiBs), i.e. a multiple of wMaxPacketSize, so the host sees
  * one continuous transfer. If a source read fails midway the promised length
  * is still honoured (zero padded) to keep the pipe in sync; *src_failed tells
  * the caller to report an error in the response instead.
@@ -341,7 +357,7 @@ static int tx_stream(const req_t *rq, uint64_t payload, src_fn src, void *ctx,
             off = 12;
             first = false;
         }
-        uint32_t want = (uint32_t)((remaining < BUF_SZ - off) ? remaining : BUF_SZ - off);
+        uint32_t want = (uint32_t)((remaining < g_buf_sz - off) ? remaining : g_buf_sz - off);
         if (want) {
             if (*src_failed || src(ctx, b + off, want) < 0) {
                 *src_failed = true;
@@ -412,30 +428,75 @@ typedef struct {
     bool     sink_failed;
 } rx_result_t;
 
+/* How the end of a host->device data phase is found. */
+enum {
+    RX_BAD = -1,
+    RX_KNOWN,   /* the payload length is known: read exactly that many bytes   */
+    RX_SHORT,   /* "0xFFFFFFFF, length unknown": ends at a short packet / ZLP  */
+    RX_MOD32,   /* > 4 GiB upload whose header holds the real length mod 2^32  */
+};
+
+/* Set by rx_stream: the data phase ended on a full packet, so the host may
+ * still send a zero-length packet before it reads our response. */
+static bool g_rx_on_boundary;
+
+/*
+ * Picks the framing of a data phase from its container header. `hint` is
+ * the payload size SendObjectInfo announced (LEN_UNKNOWN if it said
+ * 0xFFFFFFFF, i.e. >= 4 GiB) and `rq` the operation this phase belongs to.
+ *
+ * Hosts do not agree on the header length of a >= 4 GiB upload:
+ *  - the spec and our own GetObject: 0xFFFFFFFF;
+ *  - Windows: 11, that is 0xFFFFFFFF + 12 wrapped to 32 bits (issue #3);
+ *  - libmtp (Linux, macOS apps): the real size + 12 wrapped to 32 bits.
+ * The first two only tell us to read to the short packet that ends the
+ * transfer. With libmtp's, the phase ends at the short packet that makes
+ * the count agree with the header modulo 2^32. A file whose size + 12 only
+ * just passes 4 GiB (announced size known) gets a header below 12: then the
+ * announced size is the length, if the two agree modulo 2^32.
+ */
+static int rx_framing(const uint8_t *hdr, uint64_t hint, const req_t *rq, uint64_t *expected)
+{
+    const uint32_t len = rd32(hdr);
+    const bool upload = rq && rq->code == OP_SendObject &&
+                        rd16(hdr + 6) == rq->code && rd32(hdr + 8) == rq->tid;
+
+    if (len == 0xFFFFFFFFu) return RX_SHORT;
+    if (upload && hint == LEN_UNKNOWN) return len == 11 ? RX_SHORT : RX_MOD32;
+    if (len >= 12) { *expected = len - 12; return RX_KNOWN; }
+    if (hint != LEN_UNKNOWN && (uint32_t)(hint + 12) == len) { *expected = hint; return RX_KNOWN; }
+    return RX_BAD;
+}
+
 /*
  * Receives one data container. `hint` is the payload size we expect (from
  * SendObjectInfo) or LEN_UNKNOWN. The container header is authoritative once
  * it arrives. Handles: header in its own transfer or glued to the payload,
- * stray zero-length packets left over from a previous phase, and >4 GiB
- * phases whose header says 0xFFFFFFFF (ended by a short packet).
+ * stray zero-length packets left over from a previous phase, the >4 GiB
+ * header forms of rx_framing(), and hosts that split one data phase into
+ * several transfers (libmtp sends the header and the first 500 bytes on
+ * their own, which is a short packet at USB 3's 1024-byte packet size):
+ * a short packet ends a known-length phase only once all of it has arrived,
+ * like Android's MTP stack.
  *
  * Even when the sink fails (disk full) the whole phase is drained, because
  * the host will not listen for our response until it has sent everything.
  */
-static int rx_stream(uint64_t hint, sink_fn sink, void *ctx, rx_result_t *res, bool track)
+static int rx_stream(uint64_t hint, sink_fn sink, void *ctx, rx_result_t *res, bool track, const req_t *rq)
 {
     const uint32_t mps = tp_max_packet();
     uint8_t  hdr[12];
     uint32_t hdr_have = 0;
     uint64_t expected = LEN_UNKNOWN;
-    int cur = 0, r;
+    int mode = RX_SHORT, cur = 0, r;
 
     memset(res, 0, sizeof(*res));
+    g_rx_on_boundary = false;
 
     /* First read: exact size if we know it; otherwise one packet, which is
      * enough to learn the length without risking an over-read. */
-    uint32_t post = (hint != LEN_UNKNOWN && hint + 12 < BUF_SZ) ? round_up((uint32_t)hint + 12, mps)
-                  : (hint != LEN_UNKNOWN ? BUF_SZ : mps);
+    uint32_t post = (hint != LEN_UNKNOWN && hint + 12 < g_buf_sz) ? round_up((uint32_t)hint + 12, mps)
+                  : (hint != LEN_UNKNOWN ? g_buf_sz : mps);
     if ((r = tp_read_begin(g_buf[cur], post))) return r;
 
     for (;;) {
@@ -456,31 +517,28 @@ static int rx_stream(uint64_t hint, sink_fn sink, void *ctx, rx_result_t *res, b
             hdr_have += take;
             pos = take;
             if (hdr_have == 12) {
-                uint32_t len = rd32(hdr);
                 if (rd16(hdr + 4) != CT_DATA) return TP_ERROR;   /* host skipped the data phase */
-                if (len != 0xFFFFFFFFu) {
-                    if (len < 12) return TP_ERROR;
-                    expected = len - 12;
-                }
+                if ((mode = rx_framing(hdr, hint, rq, &expected)) == RX_BAD) return TP_ERROR;
                 header_only = (pos == n);
             }
         }
 
         uint32_t pay = n - pos;
-        if (expected != LEN_UNKNOWN && res->got + pay > expected)
+        if (mode == RX_KNOWN && res->got + pay > expected)
             pay = (uint32_t)(expected - res->got);           /* misbehaving host: drop excess */
+        const uint64_t got = res->got + pay;
 
         bool done;
-        if (hdr_have < 12)                                       done = short_pkt;
-        else if (expected != LEN_UNKNOWN && res->got + pay >= expected) done = true;
-        else if (short_pkt && !header_only)                      done = true;
-        else                                                     done = false;
+        if (hdr_have < 12)          done = short_pkt;
+        else if (mode == RX_KNOWN)  done = got >= expected;
+        else if (mode == RX_SHORT)  done = short_pkt && !header_only;
+        else                        done = short_pkt && (uint32_t)(got + 12) == rd32(hdr);
 
         if (!done) {
             /* Post the next read before touching the disk so USB keeps going. */
-            uint32_t next = BUF_SZ;
-            if (expected != LEN_UNKNOWN) {
-                uint64_t rem = expected - (res->got + pay);
+            uint32_t next = g_buf_sz;
+            if (mode == RX_KNOWN && hdr_have == 12) {
+                uint64_t rem = expected - got;
                 if (rem < next) next = round_up((uint32_t)rem, mps);
             }
             if ((r = tp_read_begin(g_buf[cur ^ 1], next))) return r;
@@ -489,11 +547,12 @@ static int rx_stream(uint64_t hint, sink_fn sink, void *ctx, rx_result_t *res, b
 
         if (pay && sink && !res->sink_failed && sink(ctx, b + pos, pay) < 0)
             res->sink_failed = true;
-        res->got += pay;
+        res->got = got;
         if (track) status_xfer_progress(res->got);
 
         if (done) {
-            res->complete = (hdr_have == 12) && (expected == LEN_UNKNOWN || res->got == expected);
+            res->complete = hdr_have == 12;
+            g_rx_on_boundary = n > 0 && n == post;
             return TP_OK;
         }
         cur ^= 1;
@@ -504,7 +563,7 @@ static int rx_stream(uint64_t hint, sink_fn sink, void *ctx, rx_result_t *res, b
 static int drain_data(void)
 {
     rx_result_t res;
-    return rx_stream(LEN_UNKNOWN, NULL, NULL, &res, false);
+    return rx_stream(LEN_UNKNOWN, NULL, NULL, &res, false, NULL);
 }
 
 static int dbuf_sink(void *ctx, const uint8_t *data, uint32_t n)
@@ -520,20 +579,30 @@ static int recv_dataset(bool *ok)
 {
     rx_result_t res;
     dbuf_reset(&g_db);
-    int r = rx_stream(LEN_UNKNOWN, dbuf_sink, &g_db, &res, false);
+    int r = rx_stream(LEN_UNKNOWN, dbuf_sink, &g_db, &res, false, NULL);
     *ok = (r == TP_OK) && res.complete && !res.sink_failed;
     return r;
 }
 
-typedef struct { int fd; int err; } filesink_t;
+/* FAT32 cannot hold a file of 4 GiB or more. */
+#define FAT32_FILE_MAX 0xFFFFFFFFull
+
+typedef struct { int fd; int err; uint64_t pos; } filesink_t;
 static int file_sink(void *ctx, const uint8_t *data, uint32_t n)
 {
     filesink_t *f = ctx;
     while (n) {
         ssize_t w = write(f->fd, data, n);
-        if (w <= 0) { f->err = w < 0 ? errno : ENOSPC; return -1; }
+        if (w <= 0) {
+            f->err = w < 0 ? errno : ENOSPC;
+            /* A write that fails where FAT32 runs out of file size is the
+             * 4 GiB limit, whatever error the filesystem reports for it. */
+            if (f->pos + n > FAT32_FILE_MAX && f->err != ENOSPC) f->err = EFBIG;
+            return -1;
+        }
         data += w;
         n -= (uint32_t)w;
+        f->pos += (uint64_t)w;
     }
     return 0;
 }
@@ -800,13 +869,16 @@ static int send_file(const req_t *rq, resp_t *rs, uint64_t offset, uint64_t max_
 
     filesrc_t f = { fd };
     bool failed;
+    const uint64_t t0 = status_now_ms();
     int r = tx_stream(rq, len, file_src, &f, &failed, track);
     close(fd);
 
     if (track) {
+        char rate[24];
         status_xfer_end(r == TP_OK && !failed);
         fmt_size(len, sz, sizeof(sz));
-        if (r == TP_OK && !failed) status_log("-> PC   %s (%s)", name, sz);
+        fmt_rate(len, t0, rate, sizeof(rate));
+        if (r == TP_OK && !failed) status_log("-> PC   %s (%s%s)", name, sz, rate);
         else                       status_log("!! PC   %s: transfer aborted", name);
     }
     rs->code = failed ? RC_IncompleteTransfer : RC_OK;
@@ -932,7 +1004,6 @@ static int op_send_object_info(const req_t *rq, resp_t *rs)
 
 static int op_send_object(const req_t *rq, resp_t *rs)
 {
-    (void)rq;
     char path[OBJ_PATH_MAX], sz[32], name[STATUS_LINE_LEN];
 
     if (!g_pend_valid || !objdb_valid(g_pend_handle) || !objdb_path(g_pend_handle, path, sizeof(path))) {
@@ -945,24 +1016,19 @@ static int op_send_object(const req_t *rq, resp_t *rs)
     g_pend_valid = false;
     snprintf(name, sizeof(name), "%s", objdb_get(h)->name);
 
-    filesink_t f = { open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666), 0 };
-    if (f.fd >= 0 && hint != LEN_UNKNOWN && hint > 0) {
-        /* Pre-size the file: one FAT cluster-chain allocation instead of
-         * thousands, and an early, clean StoreFull. */
-        if (ftruncate(f.fd, (off_t)hint) != 0) { f.err = ENOSPC; }
-        lseek(f.fd, 0, SEEK_SET);
-    }
+    /* The file is not pre-sized with ftruncate(): FAT has no sparse files,
+     * so growing one that way can mean zero-filling the whole size before
+     * the first byte is read, and for a big file that can outlast the PC's
+     * patience. SendObjectInfo already refused known sizes that won't fit. */
+    filesink_t f = { open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666), 0, 0 };
 
     status_xfer_begin(DIR_TO_SWITCH, name, hint);
+    const uint64_t t0 = status_now_ms();
     rx_result_t res;
-    int r = rx_stream(hint, (f.fd >= 0 && !f.err) ? file_sink : NULL, &f, &res, true);
+    int r = rx_stream(hint, f.fd >= 0 ? file_sink : NULL, &f, &res, true, rq);
 
     bool ok = (r == TP_OK) && f.fd >= 0 && !f.err && !res.sink_failed && res.complete;
-    if (f.fd >= 0) {
-        /* Trim the pre-allocation if the host sent less than announced. */
-        if (r == TP_OK && !res.sink_failed && res.got != hint && ftruncate(f.fd, (off_t)res.got) != 0) ok = false;
-        if (close(f.fd) != 0) ok = false;
-    }
+    if (f.fd >= 0 && close(f.fd) != 0) ok = false;
     status_xfer_end(ok);
 
     if (!ok) {
@@ -971,7 +1037,7 @@ static int op_send_object(const req_t *rq, resp_t *rs)
         objdb_remove(h);
         if (f.fd < 0 || f.err) {
             status_log("!! SD   %s: write failed (%s)", name,
-                       f.err == EFBIG ? "file > 4 GiB on FAT32?" : f.err == ENOSPC ? "SD full" : "I/O error");
+                       f.err == EFBIG ? "4 GiB+ file: SD is FAT32, use exFAT" : f.err == ENOSPC ? "SD full" : "I/O error");
             rs->code = (f.err == ENOSPC) ? RC_StoreFull : (f.err == EFBIG ? RC_ObjectTooLarge : RC_GeneralError);
         } else {
             status_log("!! SD   %s: transfer incomplete", name);
@@ -979,8 +1045,10 @@ static int op_send_object(const req_t *rq, resp_t *rs)
         }
         return r;
     }
+    char rate[24];
     fmt_size(res.got, sz, sizeof(sz));
-    status_log("<- PC   %s (%s)", name, sz);
+    fmt_rate(res.got, t0, rate, sizeof(rate));
+    status_log("<- PC   %s (%s%s)", name, sz, rate);
     rs->code = RC_OK;
     return TP_OK;
 }
@@ -1233,13 +1301,14 @@ static int op_send_partial_object(const req_t *rq, resp_t *rs)
         return r;
     }
     uint64_t off = (uint64_t)rq->p[1] | (uint64_t)rq->p[2] << 32;
-    filesink_t f = { open(path, O_WRONLY), 0 };
+    filesink_t f = { open(path, O_WRONLY), 0, off };
     if (f.fd >= 0 && lseek(f.fd, (off_t)off, SEEK_SET) < 0) { close(f.fd); f.fd = -1; }
     rx_result_t res;
-    int r = rx_stream(rq->p[3], f.fd >= 0 ? file_sink : NULL, &f, &res, false);
+    int r = rx_stream(rq->p[3], f.fd >= 0 ? file_sink : NULL, &f, &res, false, rq);
     if (f.fd >= 0 && close(f.fd) != 0) f.err = EIO;
     if (r) return r;
-    if (f.fd < 0 || f.err || res.sink_failed) rs->code = f.err == ENOSPC ? RC_StoreFull : RC_GeneralError;
+    if (f.fd < 0 || f.err || res.sink_failed)
+        rs->code = f.err == ENOSPC ? RC_StoreFull : f.err == EFBIG ? RC_ObjectTooLarge : RC_GeneralError;
     else rs->code = res.complete ? RC_OK : RC_IncompleteTransfer;
     rs->p[0] = (uint32_t)res.got;
     rs->np = 1;
@@ -1331,6 +1400,9 @@ static int send_response(const req_t *rq, const resp_t *rs)
     return tp_write(g_resp, len, XFER_TIMEOUT_MS);
 }
 
+/* The read for the next command is already posted (see mtp_run). */
+static bool g_cmd_posted;
+
 static void on_disconnect(void)
 {
     if (g_session_open) close_session();
@@ -1342,14 +1414,23 @@ static void on_disconnect(void)
 bool mtp_init(const mtp_config_t *cfg)
 {
     g_cfg = *cfg;
-    g_buf[0] = aligned_alloc(0x1000, BUF_SZ);
-    g_buf[1] = aligned_alloc(0x1000, BUF_SZ);
+    /* The size asked for, halved while memory is short, down to 1 MiB. */
+    uint32_t want = cfg->buf_size > BUF_SZ ? cfg->buf_size : BUF_SZ;
+    for (g_buf_sz = want; ; g_buf_sz /= 2) {
+        if (g_buf_sz < BUF_SZ) g_buf_sz = BUF_SZ;
+        g_buf[0] = aligned_alloc(0x1000, g_buf_sz);
+        g_buf[1] = aligned_alloc(0x1000, g_buf_sz);
+        if ((g_buf[0] && g_buf[1]) || g_buf_sz == BUF_SZ) break;
+        free(g_buf[0]); free(g_buf[1]);
+    }
     g_cmd    = aligned_alloc(0x1000, CMD_BUF_SZ);
     g_resp   = aligned_alloc(0x1000, CMD_BUF_SZ);
     dbuf_init(&g_db);
     if (!g_buf[0] || !g_buf[1] || !g_cmd || !g_resp) return false;
     return objdb_init(cfg->root_path);
 }
+
+uint32_t mtp_buf_size(void) { return g_buf_sz; }
 
 void mtp_exit(void)
 {
@@ -1368,6 +1449,7 @@ void mtp_run(void)
         int r = tp_wait_configured(250);
         if (r == TP_STOPPED) break;
         if (r != TP_OK) {
+            if (g_cmd_posted) { tp_abort(); g_cmd_posted = false; }
             if (connected) { connected = false; on_disconnect(); }
             continue;
         }
@@ -1375,11 +1457,17 @@ void mtp_run(void)
             connected = true;
             status_set_speed(tp_max_packet());
             status_set_state(ST_CONNECTED);
-            status_log("PC connected (%s)", tp_max_packet() >= 1024 ? "USB 3 SuperSpeed" : "USB 2 High-Speed");
+            status_log("PC connected (%s)", tp_max_packet() >= 1024 ? "USB 3 SuperSpeed"
+                       : tp_max_packet() >= 512 ? "USB 2 High-Speed" : "USB 1 Full-Speed");
         }
 
         uint32_t n;
-        r = tp_read(g_cmd, CMD_BUF_SZ, &n, TP_NO_TIMEOUT);
+        if (g_cmd_posted) {
+            g_cmd_posted = false;
+            r = tp_read_end(&n, TP_NO_TIMEOUT);
+        } else {
+            r = tp_read(g_cmd, CMD_BUF_SZ, &n, TP_NO_TIMEOUT);
+        }
         if (r == TP_STOPPED) break;
         if (r == TP_DISCONNECTED) { connected = false; on_disconnect(); continue; }
         if (r != TP_OK) { tp_abort(); continue; }
@@ -1399,6 +1487,7 @@ void mtp_run(void)
         resp_t rs;
         memset(&rs, 0, sizeof(rs));
         op_fn fn = lookup_op(rq.code);
+        g_rx_on_boundary = false;
 
         if (!fn) {
             rs.code = RC_OperationNotSupported;
@@ -1410,7 +1499,23 @@ void mtp_run(void)
             r = fn(&rq, &rs);
         }
 
+        /* A host->device data phase that ended on a full packet may be
+         * followed by a zero-length packet, and Windows and libmtp send it
+         * and block until it is accepted, before they read our response.
+         * Writing the response first deadlocked both sides until the
+         * timeout, after which every later transfer failed too (issues #1,
+         * #5). So post the read for the next command first: it takes the
+         * ZLP if one comes (ignored below as a packet shorter than a
+         * command), or else the next command, which is just as good. */
+        if (r == TP_OK && g_rx_on_boundary) {
+            r = tp_read_begin(g_cmd, CMD_BUF_SZ);
+            g_cmd_posted = r == TP_OK;
+        }
         if (r == TP_OK) r = send_response(&rq, &rs);
+        if (r != TP_OK && g_cmd_posted) {
+            tp_abort();
+            g_cmd_posted = false;
+        }
 
         if (r == TP_STOPPED) break;
         if (r == TP_DISCONNECTED) { connected = false; on_disconnect(); continue; }
@@ -1422,5 +1527,6 @@ void mtp_run(void)
             if (g_session_open) status_set_state(ST_SESSION);
         }
     }
+    if (g_cmd_posted) { tp_abort(); g_cmd_posted = false; }
     if (g_session_open) close_session();
 }

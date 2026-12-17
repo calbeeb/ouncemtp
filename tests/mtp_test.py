@@ -66,6 +66,29 @@ def object_info(name, size, fmt=0x3000, parent=0):
     return b + mtp_str(name) + mtp_str("") + mtp_str("") + mtp_str("")
 
 
+def libmtp_transfers(hdr, payload):
+    """The USB transfers libmtp's ptp_usb_senddata() makes of one data phase
+    (libusb1-glue.c): the header and the first 500 bytes on their own (a short
+    packet at USB 3), the rest in 16 KiB writes whose tail is cut down to whole
+    packets plus a short remainder, and a ZLP only if the last write was a
+    multiple of the packet size."""
+    first = hdr + payload[:500]
+    out, last = [first], len(first)
+    rest, i = payload[500:], 0
+    while i < len(rest):
+        n = len(rest) - i
+        if n > 0x4000:
+            n = 0x4000
+        elif n > MPS and n % MPS:
+            n -= n % MPS
+        out.append(rest[i:i + n])
+        i += n
+        last = n
+    if last % MPS == 0:
+        out.append(b"")
+    return out
+
+
 # ---- emulated USB host ------------------------------------------------------
 class Host:
     def __init__(self, sock):
@@ -93,11 +116,16 @@ class Host:
             if n == 0 or n % MPS != 0:
                 return bytes(acc)
 
-    def send_data(self, code, payload, mode, unknown_len=False):
+    def send_data(self, code, payload, mode, unknown_len=False, header_length=None):
         length = 0xFFFFFFFF if unknown_len else 12 + len(payload)
+        if header_length is not None:
+            length = header_length
         hdr = struct.pack("<IHHI", length, DATA, code, self.tid)
         total = 12 + len(payload)
-        if mode == "split":                         # header as its own transfer
+        if mode == "libmtp":
+            for t in libmtp_transfers(hdr, payload):
+                self.out_transfer(t)
+        elif mode == "split":                       # header as its own transfer
             self.out_transfer(hdr)
             self.out_transfer(payload)
             if len(payload) % MPS == 0 and len(payload):
@@ -107,12 +135,13 @@ class Host:
             if total % MPS == 0 and mode != "nozlp":
                 self.out_transfer(b"")              # spec-mandated ZLP
 
-    def op(self, code, params=(), data_out=None, mode="glued", unknown_len=False, expect_data=None):
+    def op(self, code, params=(), data_out=None, mode="glued", unknown_len=False, expect_data=None,
+           header_length=None):
         self.tid += 1
         cmd = struct.pack("<IHHI", 12 + 4 * len(params), CMD, code, self.tid) + b"".join(struct.pack("<I", p) for p in params)
         self.out_transfer(cmd)
         if data_out is not None:
-            self.send_data(code, data_out, mode, unknown_len)
+            self.send_data(code, data_out, mode, unknown_len, header_length)
         t = self.in_transfer()
         data = None
         ln, ty, cd, tid = struct.unpack_from("<IHHI", t)
@@ -139,9 +168,23 @@ def run(root, mps_label):
     env = dict(os.environ, MTP_MPS=str(MPS), ASAN_OPTIONS="detect_leaks=1")
     proc = subprocess.Popen([BIN, root, sockpath], env=env, stderr=subprocess.PIPE, text=True)
     srv.settimeout(10)
-    conn, _ = srv.accept()
-    conn.settimeout(30)
-    h = Host(conn)
+    try:
+        conn, _ = srv.accept()
+        conn.settimeout(30)
+        run_session(Host(conn), conn, proc, root, mps_label)
+    except BaseException:
+        # Show why the responder died (sanitizer report, DEADLOCK, assert).
+        proc.kill()
+        _, err = proc.communicate()
+        print("Responder stderr tail:\n" + err[-4000:])
+        raise
+    finally:
+        srv.close()
+        if os.path.exists(sockpath):
+            os.unlink(sockpath)
+
+
+def run_session(h, conn, proc, root, mps_label):
     rnd = random.Random(1234)
 
     print(f"[{mps_label}] device info / session")
@@ -270,6 +313,59 @@ def run(root, mps_label):
     rc, _, _ = h.op(0x100D, (), data_out=payload, unknown_len=True)
     check(rc == OK and open(os.path.join(root, "unknown_len.bin"), "rb").read() == payload, "unknown-length SendObject")
 
+    # libmtp's transfer layout (Linux file managers, OpenMTP on macOS). At
+    # USB 3 its first transfer is a short packet that must not end the phase.
+    for sz in (0, 1, 499, 500, 501, MPS - 12, MPS, 2 * MPS - 12, 0x4000, 0x4000 + 500,
+               0x4000 + 500 + MPS + 7, (1 << 20) - 12, (1 << 20) + 3 * MPS + 1):
+        name = f"libmtp_{sz}.bin"
+        payload = rnd.randbytes(sz)
+        rc, rp, _ = h.op(0x100C, (STORAGE, 0xFFFFFFFF), data_out=object_info(name, sz))
+        rc, _, _ = h.op(0x100D, (), data_out=payload, mode="libmtp")
+        check(rc == OK and open(os.path.join(root, name), "rb").read() == payload, f"libmtp-style upload {sz}")
+
+    # Issues #1 / #5: many files in a row, a lot of them ending exactly on a
+    # packet boundary (size + 12 a multiple of 512), so the host follows each
+    # with a ZLP and blocks until the device takes it. Before 1.1.0 the first
+    # one deadlocked and every later file failed.
+    for i in range(48):
+        mode = ("glued", "libmtp", "split")[i % 3]
+        sz = (i // 3 + 1) * 512 - 12 if i % 2 == 0 else rnd.randint(0, 70000)
+        name = f"batch_{i:02}.bin"
+        payload = rnd.randbytes(sz)
+        rc, rp, _ = h.op(0x100C, (STORAGE, 0xFFFFFFFF), data_out=object_info(name, sz))
+        check(rc == OK, f"batch SendObjectInfo {name}")
+        rc, _, _ = h.op(0x100D, (), data_out=payload, mode=mode)
+        check(rc == OK and open(os.path.join(root, name), "rb").read() == payload,
+              f"batch upload {name} ({sz} B, {mode})")
+    rc, _, _ = h.op(0x1004); check(rc == OK, "pipe in sync after the batch")
+
+    # >= 4 GiB as Windows sends it (issue / PR #3): ObjectInfo size unknown
+    # and a data header length of 11, i.e. (0xFFFFFFFF + 12) mod 2**32.
+    # Small payloads reproduce the framing without a 4 GiB fixture; the
+    # >4 GiB counting itself is covered by rx_test.c.
+    for mode, count in (("glued", 2 * (1 << 20) + 333), ("split", 2 * (1 << 20) + 333),
+                        ("glued", 2 * (1 << 20) - 12), ("split", 2 * (1 << 20))):
+        payload = rnd.randbytes(count)
+        name = f"windows_unknown_{mode}_{count}.bin"
+        rc, _, _ = h.op(0x100C, (STORAGE, 0xFFFFFFFF), data_out=object_info(name, 0xFFFFFFFF))
+        check(rc == OK, "Windows wrapped-length object info")
+        rc, _, _ = h.op(0x100D, data_out=payload, mode=mode, header_length=11)
+        check(rc == OK and open(os.path.join(root, name), "rb").read() == payload,
+              f"Windows wrapped-length {mode} payload={count}")
+        rc, _, _ = h.op(0x1004)
+        check(rc == OK, "pipe synchronized after Windows wrapped-length upload")
+
+    # Size announced as unknown, header with the plain length (what libmtp's
+    # wrapped header looks like below 4 GiB): read to the end, not to the
+    # first short packet.
+    for mode, count in (("glued", 777), ("glued", 3 * MPS - 12), ("libmtp", 1 << 20), ("libmtp", 3000)):
+        payload = rnd.randbytes(count)
+        name = f"unknown_plain_{mode}_{count}.bin"
+        h.op(0x100C, (STORAGE, 0xFFFFFFFF), data_out=object_info(name, 0xFFFFFFFF))
+        rc, _, _ = h.op(0x100D, data_out=payload, mode=mode)
+        check(rc == OK and open(os.path.join(root, name), "rb").read() == payload,
+              f"unknown size, plain header, {mode} {count}")
+
     # SendObjectInfo size disagrees with the data header: the header wins
     for announced, real in ((100, 5000), (3 * (1 << 20), 700), (10, 2 * (1 << 20) + MPS - 12)):
         payload = rnd.randbytes(real)
@@ -340,7 +436,6 @@ def run(root, mps_label):
     except subprocess.TimeoutExpired:
         proc.kill(); _, err = proc.communicate()
         check(False, "responder did not exit on disconnect")
-    srv.close(); os.unlink(sockpath)
     check(proc.returncode == 0, f"responder exit code {proc.returncode}")
     check("ERROR: AddressSanitizer" not in err and "runtime error" not in err, "sanitizers clean")
     check("PC disconnected" in err, "disconnect logged")

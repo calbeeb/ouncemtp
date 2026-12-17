@@ -67,6 +67,24 @@ void status_set_speed(uint32_t mps)
     UNLOCK();
 }
 
+void status_usb_state(uint8_t state, bool ready)
+{
+    /* detached, attached, powered, default (reset), address, configured,
+     * suspended */
+    static const char k_letter[] = "-aprACs";
+    LOCK();
+    g_st.usb_state = state;
+    g_st.usb_ready = ready;
+    size_t n = strlen(g_st.usb_trail);
+    if (n == sizeof(g_st.usb_trail) - 1) {           /* full: drop the oldest */
+        memmove(g_st.usb_trail, g_st.usb_trail + 1, n - 1);
+        n--;
+    }
+    g_st.usb_trail[n] = state < sizeof(k_letter) - 1 ? k_letter[state] : '?';
+    g_st.usb_trail[n + 1] = 0;
+    UNLOCK();
+}
+
 void status_log(const char *fmt, ...)
 {
     va_list ap;

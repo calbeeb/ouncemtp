@@ -15,6 +15,20 @@
  * Every wait is sliced (WAIT_SLICE_NS) so the worker notices the stop flag
  * and cable pulls promptly instead of blocking forever inside usb:ds.
  *
+ * ---- USB suspend and macOS ------------------------------------------------
+ * A suspended device keeps its address and configuration (USB 2.0 9.1.1.6):
+ * suspend is not a disconnect. macOS suspends a device no app has open
+ * shortly after configuring it, so treating UsbState_Suspended as
+ * "unplugged" dropped the session and showed "Waiting for a PC" on Macs
+ * (Windows' MTP driver keeps the device awake, which hid the bug there).
+ * Configured-then-suspended now counts as connected; posted transfers just
+ * wait for the host to resume the link.
+ *
+ * If a host has a cable connection but never configures us within
+ * STUCK_RESTART_MS, USB is restarted once without SuperSpeed. Macs are
+ * normally cabled USB-C to USB-C and can link at USB 3, whose descriptors
+ * were not verified on Switch 2 when this was written (Windows ran at USB 2).
+ *
  * ---- Switch 2 ------------------------------------------------------------
  * Switch 2's usb:ds answers with result module 293 (no Switch 1 service uses
  * it) and is undocumented. Found on hardware (firmware of November 2026):
@@ -51,18 +65,26 @@
 #define WAIT_SLICE_NS 100000000ull   /* 100 ms */
 #define MAX_INTERFACE_SLOTS 4        /* libnx's TOTAL_INTERFACES */
 #define RC_SESSION_CLOSED 0xF601u    /* KernelError_ConnectionClosed: 2001-0123 */
+#define STUCK_RESTART_MS 10000u      /* cable in, never configured: restart USB 2 only */
 
 static UsbDsInterface  g_intf_obj;
 static UsbDsEndpoint   g_ep_obj[3];
 static UsbDsInterface *g_intf;
 static UsbDsEndpoint  *g_ep_in, *g_ep_out, *g_ep_irq;
 static bool     g_rd_posted, g_wr_posted;
-static u32      g_rd_urb, g_wr_urb;
 static u32      g_mps = 512;
 static Result   g_last_rc;
 static const char *g_fail_step = "";
 static volatile int *g_stop;
 static char     g_serial[32] = "OUNCEMTP0001";
+static bool     g_ds_open;            /* usbDsInitialize() done, usbDsExit() owed */
+static bool     g_dead;               /* a USB restart failed: no usb:ds session */
+
+/* Link tracking, worker thread only (see poll_state). */
+static u8       g_state = 0xFF;       /* last UsbState seen; 0xFF = none yet */
+static bool     g_was_configured;     /* configured, no reset/detach since */
+static u64      g_unready_since;      /* ms since the cable is in but unconfigured; 0 = n/a */
+static bool     g_usb3_dropped;       /* the one-time USB 2-only restart happened */
 
 void tp_set_stop_flag(volatile int *flag) { g_stop = flag; }
 void tp_set_serial(const char *serial)
@@ -120,6 +142,8 @@ static const usb_plan_t k_libnx_plan = { 10, BUF_MAP, false, false, true, true }
 static const usb_plan_t k_switch2_plan = { 6, BUF_MAP, false, false, true, true };
 
 static const char *buf_name(buf_kind_t b) { return b == BUF_AUTO ? "auto" : b == BUF_PTR ? "ptr" : "map"; }
+
+static usb_plan_t g_plan;   /* the plan the current setup was made with */
 
 /* ---- interface / endpoint objects ------------------------------------------ */
 
@@ -533,6 +557,29 @@ static bool probe(usb_plan_t *out)
     return have;
 }
 
+/* On Switch 1 the usb sysmodule only offers SuperSpeed when the system
+ * setting usb!usb30_force_enabled is set (Atmosphere's system_settings.ini
+ * exposes it; it is off by default), so usb:ds links at USB 2 whatever
+ * descriptors we register. Read it (read-only) so a log photo tells whether
+ * Switch 2 gates USB 3 the same way. */
+static void log_usb3_setting(void)
+{
+    char s[16];
+    Result rc = setsysInitialize();
+    u8 v = 0;
+    u64 n = 0;
+    if (R_SUCCEEDED(rc)) {
+        rc = setsysGetSettingsItemValue("usb", "usb30_force_enabled", &v, sizeof(v), &n);
+        setsysExit();
+    }
+    if (R_SUCCEEDED(rc) && n >= 1) {
+        status_log("USB 3: usb30_force_enabled = %u%s", v, v ? "" : " (off: console may stay at USB 2)");
+    } else {
+        rc_short(s, sizeof(s), rc);
+        status_log("USB 3: usb30_force_enabled unreadable (%s)", s);
+    }
+}
+
 int tp_init(void)
 {
     char s[16];
@@ -543,7 +590,7 @@ int tp_init(void)
     usb_plan_t plan = k_switch2_plan;
     TRY("open usb:ds", usbDsInitialize());
     int r = setup_device(&plan, false);
-    if (r == TP_OK) return TP_OK;
+    if (r == TP_OK) { g_plan = plan; g_ds_open = true; log_usb3_setting(); return TP_OK; }
     release_objects();
     usbDsExit();
     if (strstr(g_fail_step, "configuration") == NULL) return r;
@@ -564,6 +611,9 @@ int tp_init(void)
     r = setup_device(&found, true);
     if (r == TP_OK) {
         status_log("USB: setup OK");
+        g_plan = found;
+        g_ds_open = true;
+        log_usb3_setting();
         return TP_OK;
     }
     release_objects();
@@ -575,13 +625,105 @@ void tp_exit(void)
 {
     tp_abort();
     release_objects();
-    usbDsExit();   /* disables the device, detaches from the host */
+    if (g_ds_open) usbDsExit();   /* disables the device, detaches from the host */
+    g_ds_open = false;
 }
 
+/* ---- link state ------------------------------------------------------------- */
+
+static const char *state_name(u8 s)
+{
+    static const char *const k[] = { "detached", "attached", "powered", "reset", "address", "configured", "suspended" };
+    return s < sizeof(k) / sizeof(k[0]) ? k[s] : "?";
+}
+
+/* Reads the device state, tracks configured-then-suspended, and reports each
+ * change to the UI. A failed read counts as detached. */
+static u8 poll_state(void)
+{
+    UsbState st;
+    u8 s = R_SUCCEEDED(usbDsGetState(&st)) ? (u8)st : (u8)UsbState_Detached;
+    if (s == UsbState_Configured)      g_was_configured = true;
+    else if (s != UsbState_Suspended)  g_was_configured = false;
+    bool ready = s == UsbState_Configured || (s == UsbState_Suspended && g_was_configured);
+
+    /* Cable in (past detached) but not configured: since when? */
+    if (ready || s == UsbState_Detached) g_unready_since = 0;
+    else if (!g_unready_since)           g_unready_since = status_now_ms() | 1;
+
+    if (s != g_state) {
+        g_state = s;
+        status_usb_state(s, ready);
+    }
+    return s;
+}
+
+/* Configured, or configured and then suspended by the host (idle link). */
 int tp_is_configured(void)
 {
-    UsbState s;
-    return R_SUCCEEDED(usbDsGetState(&s)) && s == UsbState_Configured;
+    if (g_dead) return 0;
+    u8 s = poll_state();
+    return s == UsbState_Configured || (s == UsbState_Suspended && g_was_configured);
+}
+
+/* Tears usb:ds down and sets it up again with `p`. Only called between
+ * transactions (nothing posted). Returns false, with no usb:ds session open,
+ * if setup failed. */
+static bool restart_usb(usb_plan_t p)
+{
+    tp_abort();
+    release_objects();
+    if (g_ds_open) usbDsExit();
+    g_ds_open = false;
+    g_was_configured = false;
+    g_unready_since = 0;
+    g_fail_step = "";
+    svcSleepThread(200000000ull);   /* let the host see the detach */
+
+    if (R_FAILED(g_last_rc = usbDsInitialize())) { g_fail_step = "open usb:ds"; return false; }
+    if (setup_device(&p, true) != TP_OK) {
+        release_objects();
+        usbDsExit();
+        return false;
+    }
+    g_plan = p;
+    g_ds_open = true;
+    return true;
+}
+
+static const char *speed_name(UsbDeviceSpeed sp)
+{
+    return sp == UsbDeviceSpeed_Super ? "USB 3" : sp == UsbDeviceSpeed_High ? "USB 2"
+         : sp == UsbDeviceSpeed_Full ? "USB 1" : "none";
+}
+
+/* The cable has been in for STUCK_RESTART_MS without the host configuring
+ * us: restart once without SuperSpeed (see the top of the file). */
+static int maybe_drop_usb3(void)
+{
+    if (g_usb3_dropped || !g_plan.super || !g_unready_since) return TP_OK;
+    if (status_now_ms() - g_unready_since < STUCK_RESTART_MS) return TP_OK;
+    g_usb3_dropped = true;
+
+    UsbDeviceSpeed sp = UsbDeviceSpeed_None;
+    usbDsGetSpeed(&sp);
+    status_log("USB: PC stuck at \"%s\" (link %s) for %us, restarting as USB 2 only",
+               state_name(g_state), speed_name(sp), STUCK_RESTART_MS / 1000);
+
+    usb_plan_t p = g_plan;
+    p.super = false;
+    if (restart_usb(p)) { status_log("USB: restarted without USB 3"); return TP_OK; }
+    char s[16];
+    rc_short(s, sizeof(s), g_last_rc);
+    status_log("!! USB 2-only restart failed at %s: %s, restoring", g_fail_step, s);
+    p.super = true;
+    if (restart_usb(p)) { status_log("USB: restored previous setup"); return TP_OK; }
+
+    g_dead = true;
+    u32 rc = g_last_rc;
+    status_set_error("USB restart failed at \"%s\": error %04u-%04u (0x%X). Restart the app.",
+                     g_fail_step, 2000 + R_MODULE(rc), R_DESCRIPTION(rc), rc);
+    return TP_ERROR;
 }
 
 static void refresh_speed(void)
@@ -596,7 +738,9 @@ int tp_wait_configured(uint32_t timeout_ms)
     u64 waited = 0, limit = (u64)timeout_ms * 1000000ull;
     for (;;) {
         if (stopping()) return TP_STOPPED;
+        if (g_dead) { svcSleepThread(WAIT_SLICE_NS); return TP_ERROR; }
         if (tp_is_configured()) { refresh_speed(); return TP_OK; }
+        if (maybe_drop_usb3() != TP_OK) return TP_ERROR;
         if (timeout_ms && waited >= limit) return TP_TIMEOUT;
         Event *ev = usbDsGetStateChangeEvent();
         if (R_SUCCEEDED(eventWait(ev, WAIT_SLICE_NS))) eventClear(ev);
@@ -623,42 +767,127 @@ void tp_abort(void)
     cancel_ep(g_ep_in, &g_wr_posted);
 }
 
-static int post(UsbDsEndpoint *ep, const void *buf, uint32_t size, u32 *urb, bool *posted)
+/* ---- transfers ---------------------------------------------------------------
+ * One tp_* transfer (up to mtp.c's 4 MiB buffer) goes out as one URB when
+ * usb:ds takes it, so the controller streams it with no gap. Switch 1 tools
+ * post multi-MiB URBs, but on Switch 2 only this app's earlier 1 MiB URBs
+ * have run on hardware. So the first time usb:ds refuses (or fails) a URB
+ * over URB_SAFE, every later transfer is cut into URB_SAFE pieces instead.
+ * A transfer cut that way is still one USB transfer to the host: every piece
+ * but the last is a whole number of packets, and a read stops at the first
+ * piece that ends short. */
+
+#define URB_SAFE (1u << 20)
+
+typedef struct {
+    UsbDsEndpoint *ep;
+    u8      *buf;
+    u32      size;     /* whole transfer                 */
+    u32      done;     /* bytes of finished pieces       */
+    u32      piece;    /* size of the piece in flight    */
+    u32      urb;
+    bool    *posted;
+} xfer_t;
+
+static xfer_t g_rd = { .posted = &g_rd_posted };
+static xfer_t g_wr = { .posted = &g_wr_posted };
+static u32    g_urb_max = UINT32_MAX;
+
+/* Lowers the URB size after usb:ds refused or failed a big one. Returns true if that
+ * changed anything (i.e. a retry in smaller pieces makes sense). */
+static bool shrink_urbs(u32 refused, Result rc)
 {
-    if (!tp_is_configured()) return TP_DISCONNECTED;
-    /* usb:ds DMA needs page-aligned buffers; the cast drops const because
-     * PostBufferAsync is used for both directions. */
-    Result rc = usbDsEndpoint_PostBufferAsync(ep, (void *)buf, size, urb);
-    if (R_FAILED(rc)) { g_last_rc = rc; return tp_is_configured() ? TP_ERROR : TP_DISCONNECTED; }
-    *posted = true;
-    return TP_OK;
+    if (refused <= URB_SAFE || g_urb_max <= URB_SAFE) return false;
+    g_urb_max = URB_SAFE;
+    char s[16];
+    rc_short(s, sizeof(s), rc);
+    status_log("USB: %u KiB transfer failed (%s), using 1 MiB pieces", (unsigned)(refused >> 10), s);
+    return true;
 }
 
-static int complete(UsbDsEndpoint *ep, u32 urb, bool *posted, uint32_t *transferred, uint32_t timeout_ms)
+static int post_piece(xfer_t *x)
+{
+    for (;;) {
+        if (stopping()) return TP_STOPPED;
+        if (g_dead || !x->ep) return TP_DISCONNECTED;
+        u32 left = x->size - x->done;
+        x->piece = left < g_urb_max ? left : g_urb_max;
+        /* usb:ds DMA needs page-aligned buffers: mtp.c's buffers are, and
+         * every piece but the last is a multiple of 1 MiB. */
+        Result rc = usbDsEndpoint_PostBufferAsync(x->ep, x->buf + x->done, x->piece, &x->urb);
+        if (R_SUCCEEDED(rc)) { *x->posted = true; return TP_OK; }
+        g_last_rc = rc;
+        /* The link state is only read (an IPC) once something has failed. */
+        if (!tp_is_configured()) return TP_DISCONNECTED;
+        if (g_state != UsbState_Suspended) {
+            if (shrink_urbs(x->piece, rc)) continue;
+            return TP_ERROR;
+        }
+        /* Refused while the host has the link suspended: retry once it resumes. */
+        svcSleepThread(WAIT_SLICE_NS);
+    }
+}
+
+static int begin(xfer_t *x, UsbDsEndpoint *ep, const void *buf, uint32_t size)
+{
+    x->ep = ep;
+    x->buf = (u8 *)buf;   /* const dropped: PostBufferAsync serves both directions */
+    x->size = size;
+    x->done = 0;
+    return post_piece(x);
+}
+
+/* Waits for the piece in flight. *got is what it moved. */
+static int wait_piece(xfer_t *x, u32 *got, u32 timeout_ms)
 {
     u64 waited = 0, limit = (u64)timeout_ms * 1000000ull;
-    *transferred = 0;
+    UsbDsEndpoint *ep = x->ep;
+    *got = 0;
     for (;;) {
         if (R_SUCCEEDED(eventWait(&ep->CompletionEvent, WAIT_SLICE_NS))) break;
         waited += WAIT_SLICE_NS;
         int why = stopping() ? TP_STOPPED
                 : !tp_is_configured() ? TP_DISCONNECTED
                 : (timeout_ms && waited >= limit) ? TP_TIMEOUT : TP_OK;
-        if (why != TP_OK) { cancel_ep(ep, posted); return why; }
+        if (why != TP_OK) { cancel_ep(ep, x->posted); return why; }
     }
     eventClear(&ep->CompletionEvent);
-    *posted = false;
+    *x->posted = false;
 
     UsbDsReportData rep;
-    u32 got = 0;
     Result rc = usbDsEndpoint_GetReportData(ep, &rep);
-    if (R_SUCCEEDED(rc)) rc = usbDsParseReportData(&rep, urb, NULL, &got);
-    if (R_FAILED(rc)) { g_last_rc = rc; return tp_is_configured() ? TP_ERROR : TP_DISCONNECTED; }
-    *transferred = got;
+    if (R_SUCCEEDED(rc)) rc = usbDsParseReportData(&rep, x->urb, NULL, got);
+    if (R_FAILED(rc)) {
+        g_last_rc = rc;
+        if (!tp_is_configured()) return TP_DISCONNECTED;
+        /* A transfer failed by a suspend: the caller retries; don't let it spin. */
+        if (g_state == UsbState_Suspended) { svcSleepThread(WAIT_SLICE_NS); return TP_ERROR; }
+        /* usb:ds took a big URB but failed it: this transfer is lost (how
+         * much of it moved is unknown), but later ones use small pieces. */
+        shrink_urbs(x->piece, rc);
+        return TP_ERROR;
+    }
     return TP_OK;
 }
 
-int tp_read_begin(void *buf, uint32_t size)            { return post(g_ep_out, buf, size, &g_rd_urb, &g_rd_posted); }
-int tp_write_begin(const void *buf, uint32_t size)     { return post(g_ep_in, buf, size, &g_wr_urb, &g_wr_posted); }
-int tp_read_end(uint32_t *n, uint32_t timeout_ms)      { return complete(g_ep_out, g_rd_urb, &g_rd_posted, n, timeout_ms); }
-int tp_write_end(uint32_t *n, uint32_t timeout_ms)     { return complete(g_ep_in, g_wr_urb, &g_wr_posted, n, timeout_ms); }
+static int end(xfer_t *x, uint32_t *transferred, uint32_t timeout_ms)
+{
+    *transferred = 0;
+    if (!*x->posted) return TP_ERROR;
+    for (;;) {
+        u32 got;
+        int r = wait_piece(x, &got, timeout_ms);
+        if (r != TP_OK) return r;
+        x->done += got;
+        /* A short piece ends the transfer (the host sent a short packet). */
+        if (got < x->piece || x->done >= x->size) break;
+        if ((r = post_piece(x)) != TP_OK) return r;
+    }
+    *transferred = x->done;
+    return TP_OK;
+}
+
+int tp_read_begin(void *buf, uint32_t size)            { return begin(&g_rd, g_ep_out, buf, size); }
+int tp_write_begin(const void *buf, uint32_t size)     { return begin(&g_wr, g_ep_in, buf, size); }
+int tp_read_end(uint32_t *n, uint32_t timeout_ms)      { return end(&g_rd, n, timeout_ms); }
+int tp_write_end(uint32_t *n, uint32_t timeout_ms)     { return end(&g_wr, n, timeout_ms); }

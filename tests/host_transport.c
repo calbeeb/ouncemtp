@@ -12,6 +12,11 @@
  *    merged response and fails the test.
  *  - Buffers must be 4 KiB aligned and only one read + one write may be in
  *    flight - asserted, since usb:ds enforces both.
+ *  - A host that ends an OUT transfer with a ZLP blocks until the device
+ *    accepts that ZLP, and only then reads the response (Windows, libmtp).
+ *    If the device starts its response with no read posted while such a ZLP
+ *    is waiting, both sides wait on each other forever. That is reported as
+ *    a fatal DEADLOCK instead of being absorbed by the socket's buffering.
  * SPDX-License-Identifier: ISC
  */
 #include "../source/transport.h"
@@ -19,6 +24,7 @@
 #include <assert.h>
 #include <poll.h>
 #include <stdio.h>
+#include <sys/socket.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -33,6 +39,7 @@ static const void *g_wr_buf; static uint32_t g_wr_size; static int g_wr_posted;
 static uint8_t *g_pend;     /* current host transfer being consumed */
 static uint32_t g_pend_len, g_pend_off;
 static int      g_have_pend;
+static int      g_zlp_owed; /* last read ended on a full-packet transfer end */
 
 static int read_full(void *p, size_t n, uint32_t timeout_ms)
 {
@@ -88,6 +95,7 @@ int tp_read_end(uint32_t *transferred, uint32_t timeout_ms)
 {
     assert(g_rd_posted);
     g_rd_posted = 0;
+    g_zlp_owed = 0;
     if (g_eof) return TP_DISCONNECTED;
     uint32_t n = 0;
     for (;;) {
@@ -115,6 +123,8 @@ int tp_read_end(uint32_t *transferred, uint32_t timeout_ms)
              * controller sees no end and keeps filling from the next transfer -
              * reproduce that, so an over-sized post shows up as a merge. */
             if (g_pend_len == 0 || g_pend_len % g_mps != 0) break;
+            /* Ended on a packet boundary: the host may follow with a ZLP. */
+            if (n == g_rd_size) { g_zlp_owed = 1; break; }
         }
         if (n == g_rd_size) break;   /* posted buffer full */
     }
@@ -122,8 +132,24 @@ int tp_read_end(uint32_t *transferred, uint32_t timeout_ms)
     return TP_OK;
 }
 
+/* Called before each device->host transfer: see the ZLP note at the top. */
+static void check_zlp_deadlock(void)
+{
+    if (!g_zlp_owed || g_rd_posted) return;
+    g_zlp_owed = 0;
+    struct pollfd pf = { g_tp_fd, POLLIN, 0 };
+    uint8_t h[4];
+    if (poll(&pf, 1, 300) == 1 && recv(g_tp_fd, h, 4, MSG_PEEK | MSG_WAITALL) == 4 &&
+        !h[0] && !h[1] && !h[2] && !h[3]) {
+        fprintf(stderr, "FATAL: DEADLOCK - host is blocked sending a ZLP but the device "
+                        "is writing its response with no OUT read posted\n");
+        abort();
+    }
+}
+
 int tp_write_begin(const void *buf, uint32_t size)
 {
+    check_zlp_deadlock();
     assert(!g_wr_posted && "two writes in flight");
     assert(((uintptr_t)buf & 0xFFF) == 0 && "unaligned write buffer");
     g_wr_buf = buf; g_wr_size = size; g_wr_posted = 1;

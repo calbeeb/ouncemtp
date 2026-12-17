@@ -41,7 +41,7 @@ include $(DEVKITPRO)/libounce/switch2_rules
 TARGET		:=	ouncemtp
 APP_TITLE	:=	OunceMTP
 APP_AUTHOR	:=	OunceMTP contributors
-APP_VERSION	:=	1.0.0
+APP_VERSION	:=	1.1.0
 ICON		:=	icon.jpg
 BUILD		:=	build
 SOURCES		:=	source

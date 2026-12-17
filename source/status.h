@@ -19,6 +19,12 @@ typedef enum {
 
 typedef enum { DIR_NONE = 0, DIR_TO_PC, DIR_TO_SWITCH, DIR_COPY } xfer_dir_t;
 
+/* USB device states, same values as libnx's UsbState. */
+enum {
+    USBST_DETACHED = 0, USBST_ATTACHED, USBST_POWERED, USBST_DEFAULT,
+    USBST_ADDRESS, USBST_CONFIGURED, USBST_SUSPENDED,
+};
+
 #define STATUS_LOG_LINES 14   /* fits the 45-row console with room to spare */
 #define STATUS_LINE_LEN  96
 
@@ -26,6 +32,13 @@ typedef struct {
     app_state_t state;
     char        error[2 * STATUS_LINE_LEN];  /* shown over two lines */
     uint32_t    usb_speed_mps;          /* 512 / 1024, 0 when detached */
+
+    /* Raw USB device state (libnx UsbState, 0-6) and a short history of it,
+     * one letter per change (see status_usb_state), so a photo of the
+     * screen shows how far the PC got with the connection. */
+    uint8_t     usb_state;
+    bool        usb_ready;              /* configured (suspend included) */
+    char        usb_trail[33];
 
     /* current transfer */
     xfer_dir_t  dir;
@@ -48,6 +61,10 @@ uint64_t status_now_ms(void);
 void status_set_state(app_state_t s);
 void status_set_error(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void status_set_speed(uint32_t mps);
+/* USB state change: `state` is a libnx UsbState (0 detached .. 6 suspended),
+ * `ready` whether the host has configured the device (also true while a
+ * configured device is suspended). */
+void status_usb_state(uint8_t state, bool ready);
 void status_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 void status_xfer_begin(xfer_dir_t dir, const char *name, uint64_t total);
