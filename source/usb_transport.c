@@ -24,11 +24,6 @@
  * Configured-then-suspended now counts as connected; posted transfers just
  * wait for the host to resume the link.
  *
- * If a host has a cable connection but never configures us within
- * STUCK_RESTART_MS, USB is restarted once without SuperSpeed. Macs are
- * normally cabled USB-C to USB-C and can link at USB 3, whose descriptors
- * were not verified on Switch 2 when this was written (Windows ran at USB 2).
- *
  * ---- Switch 2 ------------------------------------------------------------
  * Switch 2's usb:ds answers with result module 293 (no Switch 1 service uses
  * it) and is undocumented. Found on hardware (firmware of November 2026):
@@ -65,7 +60,7 @@
 #define WAIT_SLICE_NS 100000000ull   /* 100 ms */
 #define MAX_INTERFACE_SLOTS 4        /* libnx's TOTAL_INTERFACES */
 #define RC_SESSION_CLOSED 0xF601u    /* KernelError_ConnectionClosed: 2001-0123 */
-#define STUCK_RESTART_MS 10000u      /* cable in, never configured: restart USB 2 only */
+#define STUCK_LOG_MS 10000u          /* cable in, never configured: log slow-enumeration notice */
 
 static UsbDsInterface  g_intf_obj;
 static UsbDsEndpoint   g_ep_obj[3];
@@ -78,20 +73,28 @@ static const char *g_fail_step = "";
 static volatile int *g_stop;
 static char     g_serial[32] = "OUNCEMTP0001";
 static bool     g_ds_open;            /* usbDsInitialize() done, usbDsExit() owed */
-static bool     g_dead;               /* a USB restart failed: no usb:ds session */
 
 /* Link tracking, worker thread only (see poll_state). */
 static u8       g_state = 0xFF;       /* last UsbState seen; 0xFF = none yet */
 static bool     g_was_configured;     /* configured, no reset/detach since */
 static u64      g_unready_since;      /* ms since the cable is in but unconfigured; 0 = n/a */
-static bool     g_usb3_dropped;       /* the one-time USB 2-only restart happened */
+static bool     g_stuck_logged;       /* logged slow-enumeration notice once per attach */
 
 void tp_set_stop_flag(volatile int *flag) { g_stop = flag; }
 void tp_set_serial(const char *serial)
 {
-    if (serial && serial[0]) {
-        strncpy(g_serial, serial, sizeof(g_serial) - 1);
-        g_serial[sizeof(g_serial) - 1] = 0;
+    if (!serial || !serial[0]) return;
+    char clean[sizeof(g_serial)];
+    size_t len = 0;
+    for (size_t i = 0; serial[i] && len < sizeof(clean) - 1; i++) {
+        unsigned char c = (unsigned char)serial[i];
+        /* USB serial numbers must be printable ASCII without commas or spaces. */
+        if (c >= 0x21 && c <= 0x7E && c != ',')
+            clean[len++] = (char)c;
+    }
+    if (len >= 4) {
+        clean[len] = 0;
+        memcpy(g_serial, clean, len + 1);
     }
 }
 u32 tp_last_result(void) { return g_last_rc; }
@@ -142,8 +145,6 @@ static const usb_plan_t k_libnx_plan = { 10, BUF_MAP, false, false, true, true }
 static const usb_plan_t k_switch2_plan = { 6, BUF_MAP, false, false, true, true };
 
 static const char *buf_name(buf_kind_t b) { return b == BUF_AUTO ? "auto" : b == BUF_PTR ? "ptr" : "map"; }
-
-static usb_plan_t g_plan;   /* the plan the current setup was made with */
 
 /* ---- interface / endpoint objects ------------------------------------------ */
 
@@ -320,7 +321,7 @@ static void fill_device_descriptor(struct usb_device_descriptor *dev, u8 iManufa
     *dev = (struct usb_device_descriptor){
         .bLength            = USB_DT_DEVICE_SIZE,
         .bDescriptorType    = USB_DT_DEVICE,
-        .bcdUSB             = 0x0200,
+        .bcdUSB             = 0x0210, /* >= 0x0201 required when BOS descriptor is present (USB 3.0 9.2.6.6) */
         .bDeviceClass       = 0x00,   /* class is defined per interface */
         .bDeviceSubClass    = 0x00,
         .bDeviceProtocol    = 0x00,
@@ -341,32 +342,34 @@ static void fill_device_descriptor(struct usb_device_descriptor *dev, u8 iManufa
 static int setup_device(usb_plan_t *p, bool quiet)
 {
     static const u16 langs[] = { 0x0409 };   /* en-US */
-    u8 iManufacturer, iProduct, iSerial, iInterface;
+    u8 iLang = 0, iManufacturer = 0, iProduct = 0, iSerial = 0, iInterface = 0;
     struct usb_device_descriptor dev;
     char s[16];
     Result rc;
 
-    TRY("language string", usbDsAddUsbLanguageStringDescriptor(NULL, langs, 1));
+    TRY("clear device data", usbDsClearDeviceData());
+    TRY("language string", usbDsAddUsbLanguageStringDescriptor(&iLang, langs, 1));
     TRY("string descriptors", usbDsAddUsbStringDescriptor(&iManufacturer, "Nintendo"));
     TRY("string descriptors", usbDsAddUsbStringDescriptor(&iProduct, "Nintendo Switch 2"));
     TRY("string descriptors", usbDsAddUsbStringDescriptor(&iSerial, g_serial));
+    TRY("string descriptors", usbDsAddUsbStringDescriptor(&iInterface, "MTP"));  /* Windows keys on this string */
 
     fill_device_descriptor(&dev, iManufacturer, iProduct, iSerial);
-    TRY("USB 2 device descriptor", usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_High, &dev));
+    if (!p->super) dev.bcdUSB = 0x0200;
     if (p->full) {
-        dev.bcdUSB = 0x0110;
         if (R_FAILED(rc = usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_Full, &dev))) {
             p->full = false;
             if (!quiet) { rc_short(s, sizeof(s), rc); status_log("USB: USB 1 descriptor refused (%s), skipped", s); }
         }
     }
+    TRY("USB 2 device descriptor", usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_High, &dev));
     if (p->super) {
-        rc = usbDsSetBinaryObjectStore(k_bos, sizeof(k_bos));
-        if (R_SUCCEEDED(rc)) {
-            dev.bcdUSB = 0x0300;
-            dev.bMaxPacketSize0 = 0x09;      /* 2^9 = 512 for SuperSpeed EP0 */
-            rc = usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_Super, &dev);
-        }
+        struct usb_device_descriptor ss_dev = dev;
+        ss_dev.bcdUSB = 0x0300;
+        ss_dev.bMaxPacketSize0 = 0x09;      /* 2^9 = 512 for SuperSpeed EP0 */
+        rc = usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_Super, &ss_dev);
+        if (R_SUCCEEDED(rc))
+            rc = usbDsSetBinaryObjectStore(k_bos, sizeof(k_bos));
         if (R_FAILED(rc)) {
             p->super = false;
             if (!quiet) { rc_short(s, sizeof(s), rc); status_log("USB: USB 3 descriptor refused (%s), skipped", s); }
@@ -374,7 +377,6 @@ static int setup_device(usb_plan_t *p, bool quiet)
     }
 
     TRY("register interface", register_interface());
-    TRY("string descriptors", usbDsAddUsbStringDescriptor(&iInterface, "MTP"));  /* Windows keys on this string */
 
     mtp_descs_t d;
     fill_descs(&d, g_intf->interface_index, iInterface);
@@ -405,14 +407,14 @@ static Result probe_open(void)
     struct usb_device_descriptor dev;
     Result rc = usbDsInitialize();
     if (R_FAILED(rc)) return rc;
+    usbDsClearDeviceData();
     fill_device_descriptor(&dev, 0, 0, 0);
-    usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_High, &dev);
-    dev.bcdUSB = 0x0110;
     usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_Full, &dev);
-    usbDsSetBinaryObjectStore(k_bos, sizeof(k_bos));
+    usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_High, &dev);
     dev.bcdUSB = 0x0300;
     dev.bMaxPacketSize0 = 0x09;
     usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_Super, &dev);
+    usbDsSetBinaryObjectStore(k_bos, sizeof(k_bos));
     rc = register_interface();
     if (R_FAILED(rc)) usbDsExit();
     return rc;
@@ -590,7 +592,7 @@ int tp_init(void)
     usb_plan_t plan = k_switch2_plan;
     TRY("open usb:ds", usbDsInitialize());
     int r = setup_device(&plan, false);
-    if (r == TP_OK) { g_plan = plan; g_ds_open = true; log_usb3_setting(); return TP_OK; }
+    if (r == TP_OK) { g_ds_open = true; log_usb3_setting(); return TP_OK; }
     release_objects();
     usbDsExit();
     if (strstr(g_fail_step, "configuration") == NULL) return r;
@@ -611,7 +613,6 @@ int tp_init(void)
     r = setup_device(&found, true);
     if (r == TP_OK) {
         status_log("USB: setup OK");
-        g_plan = found;
         g_ds_open = true;
         log_usb3_setting();
         return TP_OK;
@@ -624,8 +625,9 @@ int tp_init(void)
 void tp_exit(void)
 {
     tp_abort();
+    if (g_ds_open) usbDsDisable();
     release_objects();
-    if (g_ds_open) usbDsExit();   /* disables the device, detaches from the host */
+    if (g_ds_open) usbDsExit();   /* closes session, detaches from the host */
     g_ds_open = false;
 }
 
@@ -648,8 +650,12 @@ static u8 poll_state(void)
     bool ready = s == UsbState_Configured || (s == UsbState_Suspended && g_was_configured);
 
     /* Cable in (past detached) but not configured: since when? */
-    if (ready || s == UsbState_Detached) g_unready_since = 0;
-    else if (!g_unready_since)           g_unready_since = status_now_ms() | 1;
+    if (ready || s == UsbState_Detached) {
+        g_unready_since = 0;
+        g_stuck_logged = false;
+    } else if (!g_unready_since) {
+        g_unready_since = status_now_ms() | 1;
+    }
 
     if (s != g_state) {
         g_state = s;
@@ -661,34 +667,8 @@ static u8 poll_state(void)
 /* Configured, or configured and then suspended by the host (idle link). */
 int tp_is_configured(void)
 {
-    if (g_dead) return 0;
     u8 s = poll_state();
     return s == UsbState_Configured || (s == UsbState_Suspended && g_was_configured);
-}
-
-/* Tears usb:ds down and sets it up again with `p`. Only called between
- * transactions (nothing posted). Returns false, with no usb:ds session open,
- * if setup failed. */
-static bool restart_usb(usb_plan_t p)
-{
-    tp_abort();
-    release_objects();
-    if (g_ds_open) usbDsExit();
-    g_ds_open = false;
-    g_was_configured = false;
-    g_unready_since = 0;
-    g_fail_step = "";
-    svcSleepThread(200000000ull);   /* let the host see the detach */
-
-    if (R_FAILED(g_last_rc = usbDsInitialize())) { g_fail_step = "open usb:ds"; return false; }
-    if (setup_device(&p, true) != TP_OK) {
-        release_objects();
-        usbDsExit();
-        return false;
-    }
-    g_plan = p;
-    g_ds_open = true;
-    return true;
 }
 
 static const char *speed_name(UsbDeviceSpeed sp)
@@ -697,33 +677,22 @@ static const char *speed_name(UsbDeviceSpeed sp)
          : sp == UsbDeviceSpeed_Full ? "USB 1" : "none";
 }
 
-/* The cable has been in for STUCK_RESTART_MS without the host configuring
- * us: restart once without SuperSpeed (see the top of the file). */
-static int maybe_drop_usb3(void)
+/* On Switch 2 (usb.gen2), omitting SuperSpeed descriptors does NOT prevent the
+ * PHY from linking at USB 3.0—instead usb.gen2 reuses the stale SuperSpeed
+ * device descriptor with an empty 9-byte config descriptor (bNumInterfaces=1,
+ * wTotalLength=9), causing Windows Code 43 / Invalid Configuration Descriptor
+ * (VID_0000&PID_0006). Never drop SuperSpeed descriptors; only log if the host
+ * takes longer than STUCK_LOG_MS to configure the device. */
+static void check_stuck_link(void)
 {
-    if (g_usb3_dropped || !g_plan.super || !g_unready_since) return TP_OK;
-    if (status_now_ms() - g_unready_since < STUCK_RESTART_MS) return TP_OK;
-    g_usb3_dropped = true;
+    if (g_stuck_logged || !g_unready_since) return;
+    if (status_now_ms() - g_unready_since < STUCK_LOG_MS) return;
+    g_stuck_logged = true;
 
     UsbDeviceSpeed sp = UsbDeviceSpeed_None;
     usbDsGetSpeed(&sp);
-    status_log("USB: PC stuck at \"%s\" (link %s) for %us, restarting as USB 2 only",
-               state_name(g_state), speed_name(sp), STUCK_RESTART_MS / 1000);
-
-    usb_plan_t p = g_plan;
-    p.super = false;
-    if (restart_usb(p)) { status_log("USB: restarted without USB 3"); return TP_OK; }
-    char s[16];
-    rc_short(s, sizeof(s), g_last_rc);
-    status_log("!! USB 2-only restart failed at %s: %s, restoring", g_fail_step, s);
-    p.super = true;
-    if (restart_usb(p)) { status_log("USB: restored previous setup"); return TP_OK; }
-
-    g_dead = true;
-    u32 rc = g_last_rc;
-    status_set_error("USB restart failed at \"%s\": error %04u-%04u (0x%X). Restart the app.",
-                     g_fail_step, 2000 + R_MODULE(rc), R_DESCRIPTION(rc), rc);
-    return TP_ERROR;
+    status_log("USB: waiting at \"%s\" (link %s) for %us",
+               state_name(g_state), speed_name(sp), STUCK_LOG_MS / 1000);
 }
 
 static void refresh_speed(void)
@@ -738,9 +707,8 @@ int tp_wait_configured(uint32_t timeout_ms)
     u64 waited = 0, limit = (u64)timeout_ms * 1000000ull;
     for (;;) {
         if (stopping()) return TP_STOPPED;
-        if (g_dead) { svcSleepThread(WAIT_SLICE_NS); return TP_ERROR; }
         if (tp_is_configured()) { refresh_speed(); return TP_OK; }
-        if (maybe_drop_usb3() != TP_OK) return TP_ERROR;
+        check_stuck_link();
         if (timeout_ms && waited >= limit) return TP_TIMEOUT;
         Event *ev = usbDsGetStateChangeEvent();
         if (R_SUCCEEDED(eventWait(ev, WAIT_SLICE_NS))) eventClear(ev);
@@ -809,7 +777,7 @@ static int post_piece(xfer_t *x)
 {
     for (;;) {
         if (stopping()) return TP_STOPPED;
-        if (g_dead || !x->ep) return TP_DISCONNECTED;
+        if (!x->ep) return TP_DISCONNECTED;
         u32 left = x->size - x->done;
         x->piece = left < g_urb_max ? left : g_urb_max;
         /* usb:ds DMA needs page-aligned buffers: mtp.c's buffers are, and

@@ -34,7 +34,7 @@ static uint32_t utf8_next(const unsigned char **ps)
     return c;
 }
 
-size_t utf8_to_utf16(const char *in, uint16_t *out, size_t max_units)
+size_t mtp_utf8_to_utf16(const char *in, uint16_t *out, size_t max_units)
 {
     const unsigned char *s = (const unsigned char *)in;
     size_t n = 0;
@@ -53,7 +53,7 @@ size_t utf8_to_utf16(const char *in, uint16_t *out, size_t max_units)
     return n;
 }
 
-size_t utf16_to_utf8(const uint16_t *in, size_t units, char *out, size_t out_size)
+size_t mtp_utf16_to_utf8(const uint16_t *in, size_t units, char *out, size_t out_size)
 {
     size_t o = 0;
     if (out_size == 0) return 0;
@@ -115,7 +115,7 @@ void dbuf_u128(dbuf_t *b, uint64_t lo, uint64_t hi) { dbuf_u64(b, lo); dbuf_u64(
 void dbuf_str(dbuf_t *b, const char *utf8)
 {
     uint16_t u[MTP_STR_MAX_UNITS];
-    size_t n = utf8 ? utf8_to_utf16(utf8, u, MTP_STR_MAX_UNITS) : 0;
+    size_t n = utf8 ? mtp_utf8_to_utf16(utf8, u, MTP_STR_MAX_UNITS) : 0;
     if (n == 0) { dbuf_u8(b, 0); return; }
     dbuf_u8(b, (uint8_t)(n + 1));          /* count includes the NUL */
     for (size_t i = 0; i < n; i++) dbuf_u16(b, u[i]);
@@ -166,5 +166,5 @@ void dparse_str(dparse_t *d, char *out, size_t out_size)
     uint8_t n = dparse_u8(d);
     for (unsigned i = 0; i < n; i++) u[i] = dparse_u16(d);
     if (d->err) n = 0;
-    utf16_to_utf8(u, n, out, out_size);
+    mtp_utf16_to_utf8(u, n, out, out_size);
 }

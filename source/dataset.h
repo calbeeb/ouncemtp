@@ -12,10 +12,12 @@
 /* MTP strings: u8 char count (incl. NUL, max 255) + UTF-16LE code units. */
 #define MTP_STR_MAX_UNITS 254
 
-/* Returns number of UTF-16 units written (no terminator), max `max_units`. */
-size_t utf8_to_utf16(const char *in, uint16_t *out, size_t max_units);
+/* Returns number of UTF-16 units written (no terminator), max `max_units`.
+ * Prefixed to avoid shadowing libnx's utf8_to_utf16 / utf16_to_utf8, which
+ * have incompatible parameter orders (out, in, len) and are called by usb:ds. */
+size_t mtp_utf8_to_utf16(const char *in, uint16_t *out, size_t max_units);
 /* Always NUL terminates `out`. Returns bytes written (no terminator). */
-size_t utf16_to_utf8(const uint16_t *in, size_t units, char *out, size_t out_size);
+size_t mtp_utf16_to_utf8(const uint16_t *in, size_t units, char *out, size_t out_size);
 
 /* ---- builder: growable buffer ------------------------------------------ */
 typedef struct {

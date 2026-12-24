@@ -231,9 +231,9 @@ static void read_serial(char *out, size_t sz)
 {
     snprintf(out, sz, "OUNCEMTP0001");
     if (R_SUCCEEDED(setsysInitialize())) {
-        SetSysSerialNumber sn;
+        SetSysSerialNumber sn = {0};
         if (R_SUCCEEDED(setsysGetSerialNumber(&sn)) && sn.number[0])
-            snprintf(out, sz, "%s", sn.number);
+            snprintf(out, sz, "%.*s", (int)sizeof(sn.number), sn.number);
         setsysExit();
     }
 }
